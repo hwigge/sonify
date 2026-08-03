@@ -54,16 +54,17 @@ _UNICODE_REPLACEMENTS = {
 def _normalize(text: str) -> str:
     """Translate common Unicode math symbols into ASCII sympy can parse.
 
-    Superscripts become ``^N`` (multi-digit handled, so ``x²³`` → ``x^23``).
+    Superscripts become ``^N`` (multi-digit handled, so ``x²³`` → ``x^23``;
+    a superscript minus works too, so ``x⁻¹`` → ``x^-1``).
     """
     out: list[str] = []
     in_super = False
     for ch in text:
-        if ch in _SUPERSCRIPT_DIGITS:
+        if ch in _SUPERSCRIPT_DIGITS or ch == "⁻":
             if not in_super:
                 out.append("^")
                 in_super = True
-            out.append(_SUPERSCRIPT_DIGITS[ch])
+            out.append(_SUPERSCRIPT_DIGITS.get(ch, "-"))
         else:
             in_super = False
             out.append(ch)
@@ -72,6 +73,24 @@ def _normalize(text: str) -> str:
 
 class ExpressionError(ValueError):
     """Raised when the user's expression cannot be parsed or compiled."""
+
+
+# Exponents beyond this stall evaluation: both sympy and the compiled numpy
+# lambda compute integer powers exactly, so e.g. 9^9^9 (a 370-million-digit
+# integer) would freeze the UI. Anything a curve could plausibly need stays
+# far below this; larger legitimate exponents overflow to inf anyway.
+_MAX_EXPONENT = 10_000
+
+
+def _check_exponents(expr: sp.Expr) -> None:
+    """Reject constant exponents too large to ever finish computing."""
+    for node in sp.preorder_traversal(expr):
+        if isinstance(node, sp.Pow) and not node.exp.free_symbols:
+            magnitude = node.exp.evalf(2)
+            if magnitude.is_comparable and abs(magnitude) > _MAX_EXPONENT:
+                raise ExpressionError(
+                    f"Exponent is too large (limit is {_MAX_EXPONENT})."
+                )
 
 
 @dataclass(frozen=True)
@@ -100,15 +119,25 @@ def parse(source: str) -> Curve:
     if not text:
         raise ExpressionError("Expression is empty.")
 
+    # Security note: sympy's parser is built on eval() and is NOT a sandbox.
+    # That is acceptable here because the text always comes from the local
+    # user typing into their own desktop app — never feed this function
+    # content from files, URLs, or IPC.
+    #
+    # evaluate=False so numeric arithmetic is not performed at parse time;
+    # _check_exponents() then rejects power bombs like 9^9^9 before anything
+    # tries to compute them.
     try:
         expr = parse_expr(
             text,
             local_dict=_LOCAL_DICT,
             transformations=_TRANSFORMS,
-            evaluate=True,
+            evaluate=False,
         )
     except (SyntaxError, tokenize.TokenError, TypeError, ValueError, AttributeError) as exc:
         raise ExpressionError(f"Could not parse expression: {exc}") from exc
+
+    _check_exponents(expr)
 
     free = expr.free_symbols - {_X}
     if free:
@@ -132,7 +161,7 @@ def sample(curve: Curve, x_min: float, x_max: float, n: int = 1000) -> tuple[np.
     them (e.g. ``tan(x)`` near its singularities).
     """
     if not (x_max > x_min):
-        raise ExpressionError("x_max must be greater than x_min.")
+        raise ValueError("x_max must be greater than x_min.")
     xs = np.linspace(x_min, x_max, n)
     with np.errstate(all="ignore"):
         ys = np.asarray(curve(xs), dtype=float)

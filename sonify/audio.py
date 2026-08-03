@@ -1,17 +1,23 @@
 """Audio engine wrapping `pyo`.
 
 Holds a single oscillator whose frequency we update in real time as the user
-sweeps x. Timbre (sine, sawtooth, square, triangle) is independent from the
+sweeps x. Timbre (pure sine, or a soft FM tone) is independent from the
 curve choice — unlike the original sonify, where the two were entangled.
 """
 from __future__ import annotations
 
-from contextlib import suppress
+import logging
 from typing import Literal
 
-from pyo import FM, Server, Sine, Fader, pa_get_devices_infos
+from pyo import FM, CallAfter, Fader, Server, SigTo, Sine, pa_get_devices_infos
+
+log = logging.getLogger(__name__)
 
 Timbre = Literal["sine", "soft"]
+
+_VOICE_LEVEL = 0.3
+_MUTE_RAMP_S = 0.01
+_VOICE_FADEOUT_S = 0.05
 
 # Preferred PortAudio device names, in order. PipeWire/PulseAudio handle
 # device routing for us; the bare "default" ALSA device usually does too.
@@ -51,9 +57,12 @@ class AudioEngine:
         self._server: Server | None = None
         self._osc = None
         self._env: Fader | None = None
+        self._mute: SigTo | None = None
         self._bell: Sine | None = None
         self._bell_env: Fader | None = None
         self._timbre: Timbre = "sine"
+        self._retired: list[tuple[Fader, object]] = []
+        self._reaper: CallAfter | None = None
 
     def start(self) -> None:
         if self._server is not None:
@@ -71,22 +80,40 @@ class AudioEngine:
         self._bell = Sine(freq=1320, mul=self._bell_env).out()
 
     def stop(self) -> None:
+        """Tear the engine down.
+
+        Each step is guarded separately: a failure in one must not skip the
+        rest — in particular ``shutdown()``, or the process would keep an
+        orphaned PortAudio stream open with no reference left to close it.
+        """
         if self._server is None:
             return
-        with suppress(Exception):
-            if self._env is not None:
-                self._env.stop()
-            if self._osc is not None:
-                self._osc.stop()
-            if self._bell is not None:
-                self._bell.stop()
+        self._reap_retired()
+        for label, obj in (
+            ("envelope", self._env),
+            ("oscillator", self._osc),
+            ("bell", self._bell),
+        ):
+            if obj is not None:
+                try:
+                    obj.stop()
+                except Exception:
+                    log.exception("Failed to stop %s during teardown", label)
+        try:
             self._server.stop()
+        except Exception:
+            log.exception("Failed to stop pyo server")
+        try:
             self._server.shutdown()
+        except Exception:
+            log.exception("Failed to shut down pyo server")
         self._server = None
         self._osc = None
         self._env = None
+        self._mute = None
         self._bell = None
         self._bell_env = None
+        self._reaper = None
 
     def set_timbre(self, timbre: Timbre) -> None:
         self._timbre = timbre
@@ -107,13 +134,13 @@ class AudioEngine:
         self.freq_lo, self.freq_hi = float(lo), float(hi)
 
     def silence(self) -> None:
-        """Drop volume to zero (e.g. for NaN regions like tan singularities)."""
-        if self._env is not None:
-            self._env.setMul(0.0)
+        """Ramp volume to zero (e.g. for NaN regions like tan singularities)."""
+        if self._mute is not None:
+            self._mute.setValue(0.0)
 
     def unmute(self) -> None:
-        if self._env is not None:
-            self._env.setMul(0.3)
+        if self._mute is not None:
+            self._mute.setValue(_VOICE_LEVEL)
 
     def edge_bell(self) -> None:
         """Play a short bell to mark a domain edge."""
@@ -121,11 +148,12 @@ class AudioEngine:
             self._bell_env.play()
 
     def _build_voice(self, timbre: Timbre) -> None:
-        # Replace the running oscillator without dropouts where possible.
         if self._osc is not None:
-            with suppress(Exception):
-                self._osc.stop()
-        self._env = Fader(fadein=0.02, fadeout=0.05, mul=0.3)
+            self._retire_voice()
+        # Volume goes through a short SigTo ramp: setting mul instantly
+        # clicks audibly at every mute/unmute (NaN region) boundary.
+        self._mute = SigTo(value=_VOICE_LEVEL, time=_MUTE_RAMP_S, init=_VOICE_LEVEL)
+        self._env = Fader(fadein=0.02, fadeout=_VOICE_FADEOUT_S, mul=self._mute)
         self._env.play()
         if timbre == "soft":
             # Low-index FM at a 2:1 ratio gives a warm, bell-like tone that's
@@ -133,3 +161,21 @@ class AudioEngine:
             self._osc = FM(carrier=440, ratio=2, index=0.4, mul=self._env).out()
         else:
             self._osc = Sine(freq=440, mul=self._env).out()
+
+    def _retire_voice(self) -> None:
+        # Fade the old voice out and stop it shortly after, instead of
+        # cutting it dead — an instant stop clicks when switching timbre
+        # mid-note. Kept referenced until reaped so GC can't cut it early.
+        if self._env is not None:
+            self._env.stop()  # triggers the fadeout
+            self._retired.append((self._env, self._osc))
+        self._reaper = CallAfter(self._reap_retired, time=_VOICE_FADEOUT_S * 2)
+
+    def _reap_retired(self) -> None:
+        for _env, osc in self._retired:
+            try:
+                osc.stop()
+            except Exception:
+                log.exception("Failed to stop retired oscillator")
+        self._retired.clear()
+        self._reaper = None

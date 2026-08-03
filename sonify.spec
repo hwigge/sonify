@@ -14,7 +14,6 @@ from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 
-block_cipher = None
 APP_NAME = "sonify"
 
 # pyo's _pyo C extension dynamically links to PortAudio/PortMidi/libsndfile/
@@ -50,11 +49,10 @@ a = Analysis(
         "notebook",
         "pytest",
     ],
-    cipher=block_cipher,
     noarchive=False,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,

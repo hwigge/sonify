@@ -22,9 +22,13 @@ no Python or system libraries needed:
 * `sonify-macos-x86_64.tar.gz` (Intel) / `sonify-macos-arm64.tar.gz` (Apple Silicon)
 * `sonify-windows-x86_64.zip`
 
-Extract, then run `sonify` (or `sonify.exe` on Windows). The macOS bundle
-is unsigned, so on first launch right-click → Open and click through the
-"unidentified developer" dialog.
+Each archive unpacks to a folder:
+
+* Linux: extract, then run `sonify/sonify`
+* Windows: extract, then run `sonify\sonify.exe`
+* macOS: extract, then open `Sonify.app`. The bundle is unsigned, so on
+  first launch right-click → Open and click through the "unidentified
+  developer" dialog.
 
 ## Build from source
 
@@ -72,7 +76,7 @@ pip download --no-deps --no-binary :all: --dest /tmp/pyosrc pyo
 cd /tmp/pyosrc && tar xzf pyo-1.0.5.tar.gz
 # in /tmp/pyosrc/pyo-1.0.5/setup.py, replace the four `# liblo` lines
 # (macros.append USE_OSC, two ad/obj_files appends, libraries.append "lo")
-# with `pass`. See the README in this repo for the exact diff.
+# with `pass`.
 ```
 
 **Problem 3 — Python 3.13+ removed the deprecated `aifc` stdlib module
@@ -109,17 +113,29 @@ without compiling anything.
 .venv/bin/python -m sonify
 ```
 
+## Tests
+
+The expression parser and the sonification mapping math are covered by a
+pytest suite that needs no display or audio device:
+
+```bash
+.venv/bin/pip install pytest
+.venv/bin/python -m pytest tests/
+```
+
 ## How to use
 
 1. Type a curve in the **Curve y =** field (e.g. `sin(x)`, `x^2 + 1`,
    `2x + sin(3x)`, `exp(-x^2)`).
 2. Set the **X domain** (defaults to `0` to `2π`).
-3. Optionally pick a **Timbre** (sine, saw, square, triangle) and a
-   **Pitch range** in Hz.
+3. Optionally pick a **Timbre** (`sine` — a pure tone, or `soft` — a
+   warm FM tone) and a **Pitch range** in Hz.
 4. Press **Load curve** (or `Ctrl+Enter` in the expression box).
-5. Sweep by dragging the slider, by **Left/Right** arrow keys (Page
-   Up/Down to jump faster), or press **Space** for an automated sweep.
-6. **Escape** stops audio.
+5. Sweep by dragging the slider, by **Left/Right** arrow keys while the
+   slider has focus (Page Up/Down to jump faster), or press **P** for an
+   automated sweep.
+6. **Escape** stops audio; moving the slider or pressing **P** again
+   resumes it.
 
 ## Expression syntax
 
@@ -146,7 +162,7 @@ It runs on every `v*` tag push and produces Linux/macOS/Windows artifacts.
 To build locally for your current OS:
 
 ```bash
-.venv/bin/pip install pyinstaller
+.venv/bin/pip install "pyinstaller>=6,<7"
 .venv/bin/pyinstaller --clean --noconfirm sonify.spec
 # output: dist/sonify/  (~320 MB; the launcher is dist/sonify/sonify)
 ```
@@ -163,7 +179,9 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 GitHub Actions builds all four artifacts (Linux, macOS Intel + ARM,
-Windows) and attaches them to a draft release.
+Windows) and attaches them to a draft release; review and publish it
+from the web UI. CI builds on Python 3.11 — the newest version pyo
+ships wheels for (see the comments in `build.yml` before bumping it).
 
 ## Architecture
 
@@ -185,5 +203,9 @@ Windows) and attaches them to a draft release.
   so users hear when they've reached an edge without sight.
 - `tan(x)`-style singularities mute the oscillator (NaN → silence)
   instead of clipping or producing extreme frequencies.
-- `Ctrl+Enter`, `Space`, `Escape` give one-key access to load, sweep,
-  and stop without moving focus to a button.
+- `Ctrl+Enter`, `P`, `Escape` give one-key access to load, sweep, and
+  stop without moving focus to a button. (`Space` is deliberately not
+  used — it must stay free to activate whichever button or combo box
+  has keyboard focus.)
+- State changes (curve loaded, audio stopped, entering an undefined
+  region) are pushed as live screen-reader announcements on Qt 6.8+.

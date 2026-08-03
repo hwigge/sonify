@@ -11,6 +11,7 @@ Designed for visually impaired users:
 """
 from __future__ import annotations
 
+import logging
 import math
 import sys
 from dataclasses import dataclass
@@ -18,8 +19,15 @@ from dataclasses import dataclass
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
+
+# Live screen-reader announcements need Qt 6.8+; degrade silently on older.
+try:
+    from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent
+    _HAVE_ANNOUNCE = True
+except ImportError:
+    _HAVE_ANNOUNCE = False
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -37,8 +45,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .audio import AudioEngine, Timbre
+from .audio import AudioEngine
 from .expr import Curve, ExpressionError, parse, sample
+from .mapping import x_to_step, y_to_freq
 
 SLIDER_STEPS = 1000  # resolution of the x slider
 SWEEP_DURATION_S = 6.0  # default time to sweep across the domain
@@ -54,8 +63,6 @@ class CurveState:
 
 
 class SonifyWindow(QMainWindow):
-    curve_loaded = Signal()
-
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Sonify — sound your math curves")
@@ -63,6 +70,7 @@ class SonifyWindow(QMainWindow):
 
         self.audio = AudioEngine()
         self.state: CurveState | None = None
+        self._in_undefined_region = False
 
         self._build_ui()
         self._wire_shortcuts()
@@ -143,6 +151,7 @@ class SonifyWindow(QMainWindow):
 
         self.play_btn = QPushButton("Play sweep")
         self.play_btn.setAccessibleName("Play automated sweep")
+        self.play_btn.setAccessibleDescription("Shortcut: P plays or pauses the sweep.")
         self.play_btn.setEnabled(False)
         self.play_btn.clicked.connect(self.toggle_sweep)
 
@@ -189,12 +198,30 @@ class SonifyWindow(QMainWindow):
 
     def _wire_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.load_curve)
-        QShortcut(QKeySequence("Space"), self, activated=self.toggle_sweep)
+        # Not Space: that must stay free to activate the focused button or
+        # combo box, which is how keyboard-only users click things. A bare
+        # letter never collides with widget semantics (line edits consume
+        # printable keys before shortcuts fire).
+        QShortcut(QKeySequence("P"), self, activated=self.toggle_sweep)
         QShortcut(QKeySequence("Escape"), self, activated=self.stop_audio)
 
     # ----- actions ----------------------------------------------------------
 
     def load_curve(self) -> None:
+        # Validate every input before touching any state, so a rejected
+        # load leaves the previous curve fully intact and consistent.
+        if self.x_max.value() <= self.x_min.value():
+            QMessageBox.warning(
+                self, "Invalid domain", "X maximum must be greater than X minimum."
+            )
+            return
+        if self.freq_hi.value() <= self.freq_lo.value():
+            QMessageBox.warning(
+                self,
+                "Invalid pitch range",
+                "Frequency high must be greater than frequency low.",
+            )
+            return
         try:
             curve = parse(self.expr_input.text())
             xs, ys = sample(curve, self.x_min.value(), self.x_max.value())
@@ -213,18 +240,19 @@ class SonifyWindow(QMainWindow):
             y_min -= 1.0
             y_max += 1.0
 
-        self.state = CurveState(curve=curve, xs=xs, ys=ys, y_min=y_min, y_max=y_max)
         self.audio.set_freq_range(self.freq_lo.value(), self.freq_hi.value())
+        self.state = CurveState(curve=curve, xs=xs, ys=ys, y_min=y_min, y_max=y_max)
         self.audio.start()
         self._draw_plot()
         self.slider.setEnabled(True)
         self.play_btn.setEnabled(True)
-        self.slider.setValue(0)
-        self._on_slider_change(0)
-        self.statusBar().showMessage(
-            f"Loaded {curve.source}.  Use the slider or press Space to sweep.",
-            5000,
-        )
+        if self.slider.value() != 0:
+            self.slider.setValue(0)  # emits valueChanged → _on_slider_change(0)
+        else:
+            self._on_slider_change(0)
+        message = f"Loaded {curve.source}.  Use the slider or press P to sweep."
+        self.statusBar().showMessage(message, 5000)
+        self._announce(message)
 
     def toggle_sweep(self) -> None:
         if self.state is None:
@@ -234,6 +262,7 @@ class SonifyWindow(QMainWindow):
             self.play_btn.setText("Play sweep")
             self.statusBar().showMessage("Sweep paused.", 2000)
         else:
+            self.audio.start()  # no-op if running; resumes after Stop audio
             if self.slider.value() >= SLIDER_STEPS:
                 self.slider.setValue(0)
             self._sweep_timer.start()
@@ -244,7 +273,9 @@ class SonifyWindow(QMainWindow):
         self._sweep_timer.stop()
         self.play_btn.setText("Play sweep")
         self.audio.stop()
-        self.statusBar().showMessage("Audio stopped.", 2000)
+        message = "Audio stopped.  Move the slider or press P to resume."
+        self.statusBar().showMessage(message, 2000)
+        self._announce(message)
 
     def closeEvent(self, event):  # noqa: N802 (Qt API)
         self._sweep_timer.stop()
@@ -256,13 +287,22 @@ class SonifyWindow(QMainWindow):
     def _on_timbre_changed(self, name: str) -> None:
         self.audio.set_timbre(name)  # type: ignore[arg-type]
 
+    def _announce(self, text: str) -> None:
+        """Push a live screen-reader announcement.
+
+        QLabel/status-bar text changes are silent to Orca/NVDA, so state
+        changes a sighted user sees must be announced explicitly.
+        """
+        if _HAVE_ANNOUNCE:
+            QAccessible.updateAccessibility(
+                QAccessibleAnnouncementEvent(self.readout, text)
+            )
+
     def _x_to_step(self, x_val: float) -> int:
         if self.state is None:
             return 0
         s = self.state
-        x_lo, x_hi = float(s.xs[0]), float(s.xs[-1])
-        t = (x_val - x_lo) / (x_hi - x_lo) if x_hi > x_lo else 0.0
-        return max(0, min(SLIDER_STEPS, int(round(t * SLIDER_STEPS))))
+        return x_to_step(x_val, float(s.xs[0]), float(s.xs[-1]), SLIDER_STEPS)
 
     def _on_canvas_press(self, event) -> None:
         if self.state is None or event.inaxes is None or event.xdata is None:
@@ -283,6 +323,7 @@ class SonifyWindow(QMainWindow):
     def _on_slider_change(self, step: int) -> None:
         if self.state is None:
             return
+        self.audio.start()  # no-op if running; resumes after Stop audio
         s = self.state
         idx = max(0, min(len(s.xs) - 1, step * (len(s.xs) - 1) // SLIDER_STEPS))
         x_val = float(s.xs[idx])
@@ -291,11 +332,15 @@ class SonifyWindow(QMainWindow):
         if not math.isfinite(y_val):
             self.audio.silence()
             self.readout.setText(f"x = {x_val:.4g},  y = undefined")
+            if not self._in_undefined_region:
+                self._in_undefined_region = True
+                self._announce("y undefined")
         else:
             self.audio.unmute()
-            t = (y_val - s.y_min) / (s.y_max - s.y_min)
-            t = max(0.0, min(1.0, t))
-            hz = self.audio.freq_lo + t * (self.audio.freq_hi - self.audio.freq_lo)
+            self._in_undefined_region = False
+            hz = y_to_freq(
+                y_val, s.y_min, s.y_max, self.audio.freq_lo, self.audio.freq_hi
+            )
             self.audio.set_frequency(hz)
             self.readout.setText(
                 f"x = {x_val:.4g},  y = {y_val:.4g},  pitch = {hz:.0f} Hz"
@@ -338,6 +383,10 @@ class SonifyWindow(QMainWindow):
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
+    )
     app = QApplication(sys.argv)
     app.setApplicationName("Sonify")
     win = SonifyWindow()
