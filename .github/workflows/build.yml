@@ -1,0 +1,105 @@
+name: build
+
+# Builds standalone Sonify binaries for Linux, macOS, and Windows.
+# Triggered by:
+#   * pushing a tag like v0.1.0  -> builds + attaches binaries to a GitHub Release
+#   * manual run from the Actions tab -> builds + uploads artifacts only
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            artifact: sonify-linux-x86_64
+            archive_cmd: tar -czf
+            archive_ext: tar.gz
+          - os: macos-13           # Intel — works for Apple Silicon via Rosetta
+            artifact: sonify-macos-x86_64
+            archive_cmd: tar -czf
+            archive_ext: tar.gz
+          - os: macos-14           # Apple Silicon native
+            artifact: sonify-macos-arm64
+            archive_cmd: tar -czf
+            archive_ext: tar.gz
+          - os: windows-2022
+            artifact: sonify-windows-x86_64
+            archive_cmd: 7z a -tzip
+            archive_ext: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ---- system audio libraries (pyo links to PortAudio + libsndfile) ----
+      - name: Install system deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            portaudio19-dev libportmidi-dev liblo-dev \
+            libsndfile1-dev libasound2-dev
+
+      - name: Install system deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew install portaudio portmidi liblo libsndfile
+
+      # PortAudio on Windows is bundled into pyo's source build via vcpkg
+      # or via prebuilt headers shipped in the source tree. No extra step
+      # is needed if the build picks the right paths — see pyo's setup.py.
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+          pip install PySide6 matplotlib numpy sympy
+          pip install pyo
+
+      - name: Build with PyInstaller
+        run: pyinstaller --clean --noconfirm sonify.spec
+
+      - name: Package artifact (unix)
+        if: runner.os != 'Windows'
+        run: |
+          cd dist
+          ${{ matrix.archive_cmd }} ../${{ matrix.artifact }}.${{ matrix.archive_ext }} sonify
+
+      - name: Package artifact (windows)
+        if: runner.os == 'Windows'
+        run: |
+          cd dist
+          ${{ matrix.archive_cmd }} ../${{ matrix.artifact }}.${{ matrix.archive_ext }} sonify
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Attach artifacts to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

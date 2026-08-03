@@ -1,0 +1,349 @@
+"""PySide6 GUI for sonify.
+
+Designed for visually impaired users:
+* every control has an accessible name and description
+* the focus order is logical (expression → domain → timbre → sweep)
+* the slider is keyboard-driven (arrow keys step, Page keys jump)
+* a Play/Pause button does an automated sweep so the curve can be heard
+  end-to-end without touching the slider
+* short bells mark the start and end of the x-domain
+* `tan(x)`-style singularities mute the tone instead of clipping
+"""
+from __future__ import annotations
+
+import math
+import sys
+from dataclasses import dataclass
+
+import numpy as np
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.figure import Figure
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .audio import AudioEngine, Timbre
+from .expr import Curve, ExpressionError, parse, sample
+
+SLIDER_STEPS = 1000  # resolution of the x slider
+SWEEP_DURATION_S = 6.0  # default time to sweep across the domain
+
+
+@dataclass
+class CurveState:
+    curve: Curve
+    xs: np.ndarray
+    ys: np.ndarray
+    y_min: float
+    y_max: float
+
+
+class SonifyWindow(QMainWindow):
+    curve_loaded = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Sonify — sound your math curves")
+        self.resize(1100, 760)
+
+        self.audio = AudioEngine()
+        self.state: CurveState | None = None
+
+        self._build_ui()
+        self._wire_shortcuts()
+
+        self._sweep_timer = QTimer(self)
+        self._sweep_timer.setInterval(33)  # ~30 fps
+        self._sweep_timer.timeout.connect(self._sweep_tick)
+
+    # ----- UI construction --------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+
+        # --- inputs row -----------------------------------------------------
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        self.expr_input = QLineEdit("sin(x)")
+        self.expr_input.setAccessibleName("Curve expression")
+        self.expr_input.setAccessibleDescription(
+            "Math expression in x. Examples: sin(x), x^2, exp(-x^2), 2x + sin(3x)."
+        )
+        self.expr_input.setPlaceholderText("e.g. sin(x) + 0.5*cos(2x)")
+        self.expr_input.returnPressed.connect(self.load_curve)
+
+        self.x_min = QDoubleSpinBox()
+        self.x_min.setRange(-1e6, 1e6)
+        self.x_min.setDecimals(4)
+        self.x_min.setValue(0.0)
+        self.x_min.setAccessibleName("X minimum")
+
+        self.x_max = QDoubleSpinBox()
+        self.x_max.setRange(-1e6, 1e6)
+        self.x_max.setDecimals(4)
+        self.x_max.setValue(2 * math.pi)
+        self.x_max.setAccessibleName("X maximum")
+
+        x_row = QHBoxLayout()
+        x_row.addWidget(self.x_min)
+        x_row.addWidget(QLabel("to"))
+        x_row.addWidget(self.x_max)
+
+        self.timbre = QComboBox()
+        self.timbre.addItems(["sine", "soft"])
+        self.timbre.setAccessibleName("Timbre")
+        self.timbre.currentTextChanged.connect(self._on_timbre_changed)
+
+        self.freq_lo = QDoubleSpinBox()
+        self.freq_lo.setRange(20, 8000)
+        self.freq_lo.setValue(220)
+        self.freq_lo.setSuffix(" Hz")
+        self.freq_lo.setAccessibleName("Frequency low")
+
+        self.freq_hi = QDoubleSpinBox()
+        self.freq_hi.setRange(20, 8000)
+        self.freq_hi.setValue(880)
+        self.freq_hi.setSuffix(" Hz")
+        self.freq_hi.setAccessibleName("Frequency high")
+
+        freq_row = QHBoxLayout()
+        freq_row.addWidget(self.freq_lo)
+        freq_row.addWidget(QLabel("to"))
+        freq_row.addWidget(self.freq_hi)
+
+        form.addRow("Curve y =", self.expr_input)
+        form.addRow("X domain:", x_row)
+        form.addRow("Timbre:", self.timbre)
+        form.addRow("Pitch range:", freq_row)
+        outer.addLayout(form)
+
+        # --- buttons row ----------------------------------------------------
+        btn_row = QHBoxLayout()
+        self.load_btn = QPushButton("Load curve")
+        self.load_btn.setAccessibleName("Load curve")
+        self.load_btn.clicked.connect(self.load_curve)
+
+        self.play_btn = QPushButton("Play sweep")
+        self.play_btn.setAccessibleName("Play automated sweep")
+        self.play_btn.setEnabled(False)
+        self.play_btn.clicked.connect(self.toggle_sweep)
+
+        self.stop_btn = QPushButton("Stop audio")
+        self.stop_btn.setAccessibleName("Stop audio")
+        self.stop_btn.clicked.connect(self.stop_audio)
+        btn_row.addWidget(self.load_btn)
+        btn_row.addWidget(self.play_btn)
+        btn_row.addWidget(self.stop_btn)
+        btn_row.addStretch(1)
+        outer.addLayout(btn_row)
+
+        # --- plot -----------------------------------------------------------
+        self.figure = Figure(figsize=(8, 4))
+        self.canvas = FigureCanvas(self.figure)
+        self.canvas.setAccessibleName("Curve plot")
+        self.canvas.setAccessibleDescription(
+            "Click or drag (also works with touch) to set the x position."
+        )
+        self._canvas_dragging = False
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_press)
+        self.canvas.mpl_connect("motion_notify_event", self._on_canvas_motion)
+        self.canvas.mpl_connect("button_release_event", self._on_canvas_release)
+        outer.addWidget(self.canvas, 1)
+
+        # --- slider ---------------------------------------------------------
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, SLIDER_STEPS)
+        self.slider.setSingleStep(1)
+        self.slider.setPageStep(SLIDER_STEPS // 20)
+        self.slider.setAccessibleName("X position")
+        self.slider.setAccessibleDescription(
+            "Use left and right arrow keys to step. Page Up and Page Down jump faster."
+        )
+        self.slider.valueChanged.connect(self._on_slider_change)
+        self.slider.setEnabled(False)
+        outer.addWidget(self.slider)
+
+        self.readout = QLabel("Load a curve to begin.")
+        self.readout.setAccessibleName("Current value")
+        outer.addWidget(self.readout)
+
+        self.setStatusBar(QStatusBar())
+
+    def _wire_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.load_curve)
+        QShortcut(QKeySequence("Space"), self, activated=self.toggle_sweep)
+        QShortcut(QKeySequence("Escape"), self, activated=self.stop_audio)
+
+    # ----- actions ----------------------------------------------------------
+
+    def load_curve(self) -> None:
+        try:
+            curve = parse(self.expr_input.text())
+            xs, ys = sample(curve, self.x_min.value(), self.x_max.value())
+        except ExpressionError as exc:
+            QMessageBox.warning(self, "Invalid curve", str(exc))
+            return
+
+        finite = ys[np.isfinite(ys)]
+        if finite.size == 0:
+            QMessageBox.warning(
+                self, "Invalid curve", "Curve has no finite values in the chosen domain."
+            )
+            return
+        y_min, y_max = float(np.min(finite)), float(np.max(finite))
+        if y_min == y_max:
+            y_min -= 1.0
+            y_max += 1.0
+
+        self.state = CurveState(curve=curve, xs=xs, ys=ys, y_min=y_min, y_max=y_max)
+        self.audio.set_freq_range(self.freq_lo.value(), self.freq_hi.value())
+        self.audio.start()
+        self._draw_plot()
+        self.slider.setEnabled(True)
+        self.play_btn.setEnabled(True)
+        self.slider.setValue(0)
+        self._on_slider_change(0)
+        self.statusBar().showMessage(
+            f"Loaded {curve.source}.  Use the slider or press Space to sweep.",
+            5000,
+        )
+
+    def toggle_sweep(self) -> None:
+        if self.state is None:
+            return
+        if self._sweep_timer.isActive():
+            self._sweep_timer.stop()
+            self.play_btn.setText("Play sweep")
+            self.statusBar().showMessage("Sweep paused.", 2000)
+        else:
+            if self.slider.value() >= SLIDER_STEPS:
+                self.slider.setValue(0)
+            self._sweep_timer.start()
+            self.play_btn.setText("Pause sweep")
+            self.statusBar().showMessage("Sweeping…", 2000)
+
+    def stop_audio(self) -> None:
+        self._sweep_timer.stop()
+        self.play_btn.setText("Play sweep")
+        self.audio.stop()
+        self.statusBar().showMessage("Audio stopped.", 2000)
+
+    def closeEvent(self, event):  # noqa: N802 (Qt API)
+        self._sweep_timer.stop()
+        self.audio.stop()
+        super().closeEvent(event)
+
+    # ----- internals --------------------------------------------------------
+
+    def _on_timbre_changed(self, name: str) -> None:
+        self.audio.set_timbre(name)  # type: ignore[arg-type]
+
+    def _x_to_step(self, x_val: float) -> int:
+        if self.state is None:
+            return 0
+        s = self.state
+        x_lo, x_hi = float(s.xs[0]), float(s.xs[-1])
+        t = (x_val - x_lo) / (x_hi - x_lo) if x_hi > x_lo else 0.0
+        return max(0, min(SLIDER_STEPS, int(round(t * SLIDER_STEPS))))
+
+    def _on_canvas_press(self, event) -> None:
+        if self.state is None or event.inaxes is None or event.xdata is None:
+            return
+        self._canvas_dragging = True
+        self.slider.setValue(self._x_to_step(float(event.xdata)))
+
+    def _on_canvas_motion(self, event) -> None:
+        if not self._canvas_dragging or self.state is None:
+            return
+        if event.inaxes is None or event.xdata is None:
+            return
+        self.slider.setValue(self._x_to_step(float(event.xdata)))
+
+    def _on_canvas_release(self, event) -> None:  # noqa: ARG002
+        self._canvas_dragging = False
+
+    def _on_slider_change(self, step: int) -> None:
+        if self.state is None:
+            return
+        s = self.state
+        idx = max(0, min(len(s.xs) - 1, step * (len(s.xs) - 1) // SLIDER_STEPS))
+        x_val = float(s.xs[idx])
+        y_val = float(s.ys[idx])
+
+        if not math.isfinite(y_val):
+            self.audio.silence()
+            self.readout.setText(f"x = {x_val:.4g},  y = undefined")
+        else:
+            self.audio.unmute()
+            t = (y_val - s.y_min) / (s.y_max - s.y_min)
+            t = max(0.0, min(1.0, t))
+            hz = self.audio.freq_lo + t * (self.audio.freq_hi - self.audio.freq_lo)
+            self.audio.set_frequency(hz)
+            self.readout.setText(
+                f"x = {x_val:.4g},  y = {y_val:.4g},  pitch = {hz:.0f} Hz"
+            )
+
+        if step in (0, SLIDER_STEPS):
+            self.audio.edge_bell()
+
+        self._update_cursor(x_val)
+
+    def _sweep_tick(self) -> None:
+        steps_per_tick = max(1, int(SLIDER_STEPS / (SWEEP_DURATION_S / 0.033)))
+        new_val = self.slider.value() + steps_per_tick
+        if new_val >= SLIDER_STEPS:
+            new_val = SLIDER_STEPS
+            self._sweep_timer.stop()
+            self.play_btn.setText("Play sweep")
+        self.slider.setValue(new_val)
+
+    def _draw_plot(self) -> None:
+        assert self.state is not None
+        s = self.state
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.plot(s.xs, s.ys, linewidth=1.5)
+        ax.set_xlim(s.xs[0], s.xs[-1])
+        pad = 0.1 * (s.y_max - s.y_min)
+        ax.set_ylim(s.y_min - pad, s.y_max + pad)
+        ax.set_xlabel("x")
+        ax.set_ylabel(f"y = {s.curve.source}")
+        ax.grid(True, alpha=0.3)
+        self._cursor = ax.axvline(x=s.xs[0], color="red", linestyle="--", linewidth=1)
+        self.figure.tight_layout()
+        self.canvas.draw_idle()
+
+    def _update_cursor(self, x_val: float) -> None:
+        if hasattr(self, "_cursor"):
+            self._cursor.set_xdata([x_val, x_val])
+            self.canvas.draw_idle()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Sonify")
+    win = SonifyWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
