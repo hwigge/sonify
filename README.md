@@ -8,7 +8,9 @@ A rebuild of [hwigge/sonify](https://github.com/hwigge/sonify), with two
 big improvements:
 
 1. **Any curve, not just a fixed list.** Type `sin(x) + 0.5*cos(2x)`,
-   `exp(-x^2)`, `tan(x)/2`, anything sympy can parse.
+   `exp(-x^2)`, `tan(x)/2`, or any other formula in `x` built from the
+   functions, constants and operators listed under
+   [Expression syntax](#expression-syntax).
 2. **Designed for accessibility.** Keyboard-only operation, screen-reader
    names on every control, automated sweep mode, edge bells, and graceful
    handling of singularities (silence instead of clipping at `tan` poles).
@@ -139,20 +141,45 @@ pytest suite that needs no display or audio device:
 
 ## Expression syntax
 
-Powered by [sympy](https://www.sympy.org/), so most "math notation"
-shortcuts work:
+Expressions are parsed with [sympy](https://www.sympy.org/) after a check
+against a fixed list. These are the only building blocks allowed:
 
-| Syntax              | Meaning                    |
-| ------------------- | -------------------------- |
-| `sin`, `cos`, `tan` | trig functions             |
-| `asin`, `atan2`     | inverse trig               |
-| `exp`, `log`, `sqrt`| usual transcendentals      |
-| `^` or `**`         | power                      |
-| `2x`                | implicit multiplication    |
-| `pi`, `e`, `tau`    | named constants            |
+| Syntax                         | Meaning                                   |
+| ------------------------------ | ----------------------------------------- |
+| `x`                            | the variable (the only one)               |
+| `sin`, `cos`, `tan`            | trig functions                            |
+| `asin`, `acos`, `atan`         | inverse trig                              |
+| `atan2(y, x)`                  | inverse tangent of `y/x`, by quadrant     |
+| `sinh`, `cosh`, `tanh`         | hyperbolic functions                      |
+| `exp`, `log`, `ln`, `sqrt`     | usual transcendentals (`log` is `ln`)     |
+| `log(x, b)`                    | logarithm to base `b`                     |
+| `abs`, `floor`, `sign`         | absolute value, rounding down, sign       |
+| `pi`, `e`, `tau`               | named constants                           |
+| `+ - * /`, `^` or `**`         | arithmetic and power                      |
+| `( )` and `,`                  | grouping and separating arguments         |
+| `2`, `0.5`, `.5`, `1e-3`       | decimal numbers (length limit below)      |
+| `2x`, `2 pi x`, `sin(3x)`      | implicit multiplication                   |
+| `sin x`                        | shorthand for `sin(x)`                    |
+| `sin**2(x)`                    | shorthand for `sin(x)^2`; do not nest it  |
+| `π`, `τ`, `x²`, `x⁻¹`          | Unicode forms of `pi`, `tau` and powers   |
+| `−`, `×`, `·`, `÷`             | Unicode forms of the operators            |
 
-Only `x` is allowed as a variable; anything else is rejected with a
-clear error.
+Anything else is rejected with an error message. A name, number or symbol
+that is not allowed is named in the message: other variables and names
+(including other functions such as `gamma` or `max`), complex, hex, octal,
+binary and underscored numbers, strings, `[ ]` and `{ }`, and symbols such
+as `= : ; ! @ %`. Unbalanced brackets, empty `( )`, a comma outside a
+function call, a missing argument and the wrong number of arguments get
+their own messages. A number may have at most 50 characters and an
+exponent of at most 3 digits. Numbers, powers and functions without `x`
+must be finite in floating point, so `10^400` and `1/0` are rejected. Very
+large or very small numbers can still overflow or round to zero part-way
+through a formula with `x` in it, even where your brackets should
+prevent it. For example, `9 x 1e308` and `1e308*(x*1e-308)` are both
+accepted, and both are silent at `x = 2`. The curve must be real-valued:
+NaN and infinity at poles or outside a function's domain are fine (they
+play as silence, as do values too large to plot), but complex results such
+as `(-1)^0.5` are rejected.
 
 ## Packaging — building binaries yourself
 

@@ -49,6 +49,8 @@ from .audio import AudioEngine
 from .expr import Curve, ExpressionError, parse, sample
 from .mapping import x_to_step, y_to_freq
 
+log = logging.getLogger(__name__)
+
 SLIDER_STEPS = 1000  # resolution of the x slider
 SWEEP_DURATION_S = 6.0  # default time to sweep across the domain
 
@@ -227,6 +229,14 @@ class SonifyWindow(QMainWindow):
             xs, ys = sample(curve, self.x_min.value(), self.x_max.value())
         except ExpressionError as exc:
             QMessageBox.warning(self, "Invalid curve", str(exc))
+            return
+        except Exception:
+            # Last resort: parse() should only raise ExpressionError, but an
+            # exception escaping a Qt slot would make Load silently do nothing.
+            log.exception("Unexpected error loading %r", self.expr_input.text())
+            message = "This curve could not be loaded. Try a different expression."
+            self._announce(message)
+            QMessageBox.warning(self, "Invalid curve", message)
             return
 
         finite = ys[np.isfinite(ys)]
